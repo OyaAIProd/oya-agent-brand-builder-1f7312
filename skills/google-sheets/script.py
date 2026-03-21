@@ -3,49 +3,51 @@ import json
 import time
 import httpx
 
-try:
-    from google.oauth2 import credentials, service_account
-    from google.auth.transport.requests import Request as AuthRequest
-except ImportError:
-    print(json.dumps({"error": "google-auth not installed. pip install google-auth"}))
-    raise SystemExit(1)
-
 SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
-SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive.readonly"]
+DELAY = 0.05
+MAX_RETRIES = 3
 
 
-def get_creds(creds_json):
-    if creds_json.get("type") == "authorized_user":
-        creds = credentials.Credentials.from_authorized_user_info(creds_json, scopes=SCOPES)
-    else:
-        creds = service_account.Credentials.from_service_account_info(creds_json, scopes=SCOPES)
-    creds.refresh(AuthRequest())
-    return creds
+def get_access_token(creds_json):
+    """Exchange refresh token for a fresh access token from credentials JSON."""
+    creds = json.loads(creds_json) if isinstance(creds_json, str) else creds_json
+    r = httpx.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": creds["client_id"],
+            "client_secret": creds["client_secret"],
+            "refresh_token": creds["refresh_token"],
+            "grant_type": "refresh_token",
+        },
+    )
+    r.raise_for_status()
+    return r.json()["access_token"]
 
 
-def headers(creds):
-    return {"Authorization": f"Bearer {creds.token}", "Content-Type": "application/json"}
+def auth_headers(token):
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
-def _api(method, url, creds, timeout=15, **kwargs):
+def _api(method, url, hdrs, timeout=15, **kwargs):
     """HTTP request with exponential backoff on 429."""
-    for attempt in range(4):
+    time.sleep(DELAY)
+    for attempt in range(MAX_RETRIES + 1):
         with httpx.Client(timeout=timeout) as c:
-            r = c.request(method, url, headers=headers(creds), **kwargs)
-        if r.status_code == 429 and attempt < 3:
+            r = c.request(method, url, headers=hdrs, **kwargs)
+        if r.status_code == 429 and attempt < MAX_RETRIES:
             time.sleep(min(2 ** attempt, 30))
             continue
         r.raise_for_status()
         return r.json()
 
 
-def do_list_spreadsheets(creds, query, limit):
+def do_list_spreadsheets(hdrs, query, limit):
     q = "mimeType='application/vnd.google-apps.spreadsheet'"
     if query:
         q += f" and name contains '{query}'"
     params = {"q": q, "pageSize": min(limit, 50), "fields": "files(id,name,modifiedTime,webViewLink)"}
-    data = _api("GET", DRIVE_API, creds, params=params)
+    data = _api("GET", DRIVE_API, hdrs, params=params)
     files = data.get("files", [])
     return {
         "spreadsheets": [
@@ -56,8 +58,8 @@ def do_list_spreadsheets(creds, query, limit):
     }
 
 
-def do_get_sheet_info(creds, spreadsheet_id):
-    data = _api("GET", f"{SHEETS_API}/{spreadsheet_id}", creds,
+def do_get_sheet_info(hdrs, spreadsheet_id):
+    data = _api("GET", f"{SHEETS_API}/{spreadsheet_id}", hdrs,
                 params={"fields": "spreadsheetId,properties.title,sheets.properties"})
     sheets = data.get("sheets", [])
     return {
@@ -75,37 +77,61 @@ def do_get_sheet_info(creds, spreadsheet_id):
     }
 
 
-def do_read_sheet(creds, spreadsheet_id, range_str):
-    data = _api("GET", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}", creds)
+def _resolve_range(hdrs, spreadsheet_id, range_str):
+    """If range uses 'Sheet1' as the sheet name, verify it exists; if not, swap in the actual first sheet name."""
+    # Extract sheet name portion (before '!') or the whole string
+    if "!" in range_str:
+        sheet_part, cell_part = range_str.split("!", 1)
+    else:
+        sheet_part, cell_part = range_str, ""
+    # Strip quotes for comparison
+    if sheet_part.strip("'") != "Sheet1":
+        return range_str
+    info = _api("GET", f"{SHEETS_API}/{spreadsheet_id}", hdrs,
+                params={"fields": "sheets.properties.title"})
+    sheets = info.get("sheets", [])
+    if sheets:
+        first = sheets[0]["properties"]["title"]
+        if first != "Sheet1":
+            name = f"'{first}'" if " " in first else first
+            return f"{name}!{cell_part}" if cell_part else name
+    return range_str
+
+
+def do_read_sheet(hdrs, spreadsheet_id, range_str):
+    range_str = _resolve_range(hdrs, spreadsheet_id, range_str)
+    data = _api("GET", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}", hdrs)
     values = data.get("values", [])
     return {"range": data.get("range", ""), "values": values, "rows": len(values)}
 
 
-def do_write_cells(creds, spreadsheet_id, range_str, values):
+def do_write_cells(hdrs, spreadsheet_id, range_str, values):
+    range_str = _resolve_range(hdrs, spreadsheet_id, range_str)
     if isinstance(values, str):
         values = json.loads(values)
     body = {"range": range_str, "majorDimension": "ROWS", "values": values}
-    data = _api("PUT", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}", creds,
+    data = _api("PUT", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}", hdrs,
                 json=body, params={"valueInputOption": "USER_ENTERED"})
     return {"updated_range": data.get("updatedRange", ""), "updated_cells": data.get("updatedCells", 0)}
 
 
-def do_append_rows(creds, spreadsheet_id, range_str, values):
+def do_append_rows(hdrs, spreadsheet_id, range_str, values):
+    range_str = _resolve_range(hdrs, spreadsheet_id, range_str)
     if isinstance(values, str):
         values = json.loads(values)
     body = {"range": range_str, "majorDimension": "ROWS", "values": values}
-    data = _api("POST", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}:append", creds,
+    data = _api("POST", f"{SHEETS_API}/{spreadsheet_id}/values/{range_str}:append", hdrs,
                 json=body, params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"})
     updates = data.get("updates", {})
     return {"updated_range": updates.get("updatedRange", ""), "updated_rows": updates.get("updatedRows", 0)}
 
 
-def do_create_spreadsheet(creds, title, sheet_names):
+def do_create_spreadsheet(hdrs, title, sheet_names):
     body = {"properties": {"title": title}}
     if sheet_names:
         names = [n.strip() for n in sheet_names.split(",") if n.strip()]
         body["sheets"] = [{"properties": {"title": name}} for name in names]
-    data = _api("POST", SHEETS_API, creds, json=body)
+    data = _api("POST", SHEETS_API, hdrs, json=body)
     return {
         "spreadsheet_id": data["spreadsheetId"],
         "title": data["properties"]["title"],
@@ -115,23 +141,23 @@ def do_create_spreadsheet(creds, title, sheet_names):
 
 
 try:
-    creds_json = json.loads(os.environ["GOOGLE_SHEETS_CREDENTIALS_JSON"])
-    creds = get_creds(creds_json)
+    token = get_access_token(os.environ["GOOGLE_SHEETS_CREDENTIALS_JSON"])
+    hdrs = auth_headers(token)
     inp = json.loads(os.environ.get("INPUT_JSON", "{}"))
     action = inp.get("action", "")
 
     if action == "list_spreadsheets":
-        result = do_list_spreadsheets(creds, inp.get("query", ""), inp.get("limit", 10))
+        result = do_list_spreadsheets(hdrs, inp.get("query", ""), inp.get("limit", 10))
     elif action == "get_sheet_info":
-        result = do_get_sheet_info(creds, inp.get("spreadsheet_id", ""))
+        result = do_get_sheet_info(hdrs, inp.get("spreadsheet_id", ""))
     elif action == "read_sheet":
-        result = do_read_sheet(creds, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"))
+        result = do_read_sheet(hdrs, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"))
     elif action == "write_cells":
-        result = do_write_cells(creds, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"), inp.get("values", "[]"))
+        result = do_write_cells(hdrs, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"), inp.get("values", "[]"))
     elif action == "append_rows":
-        result = do_append_rows(creds, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"), inp.get("values", "[]"))
+        result = do_append_rows(hdrs, inp.get("spreadsheet_id", ""), inp.get("range", "Sheet1"), inp.get("values", "[]"))
     elif action == "create_spreadsheet":
-        result = do_create_spreadsheet(creds, inp.get("title", "Untitled"), inp.get("sheet_names", ""))
+        result = do_create_spreadsheet(hdrs, inp.get("title", "Untitled"), inp.get("sheet_names", ""))
     else:
         result = {"error": f"Unknown action: {action}"}
 
